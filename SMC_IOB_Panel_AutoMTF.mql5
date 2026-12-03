@@ -1,0 +1,1093 @@
+//+------------------------------------------------------------------+
+//|                                          SMC_Panel_AutoMTF.mq5   |
+//|   SMC (Current TF + 1 Higher TF) + Inside Bar (IB) & Outside     |
+//|   Bar (OB) zones with Panel toggles (IB & OB default OFF)        |
+//+------------------------------------------------------------------+
+#property copyright "LuxAlgo SMC Trend Logic + OneLeg IB/OB Zones"
+#property version   "3.11"
+#property indicator_chart_window
+#property indicator_buffers 4
+#property indicator_plots   1
+
+#property indicator_label1  "Current External Bias"
+#property indicator_type1   DRAW_NONE
+
+#define LUX_GREEN       C'8,153,129'    // #089981 (Unified Bullish)
+#define LUX_RED         C'242,54,69'    // #F23645 (Unified Bearish)
+#define NEUTRAL_GRAY    C'165,172,186'
+
+#define PANEL_BG        C'28,32,42'
+#define PANEL_BORDER    C'70,78,96'
+#define BTN_ON_BG       C'14,116,99'
+#define BTN_OFF_BG      C'52,58,72'
+#define BTN_TEXT_ON     clrWhite
+#define BTN_TEXT_OFF    C'180,186,198'
+
+#define BULLISH_LEG 1
+#define BEARISH_LEG 0
+#define BULLISH      1
+#define BEARISH     -1
+
+input group "=== 1. SMC Structure (Current & +1 TF) ==="
+input int  InpSwingLength      = 50;    // Current TF External (Swing) Length
+input int  InpInternalLength   = 5;     // Current TF Internal Length
+input int  InpHighExtLength    = 20;    // Higher (+1 TF) External Length
+input int  InpHighIntLength    = 5;     // Higher (+1 TF) Internal Length
+input bool InpInitShowInt      = false; // Mặc định Current TF Internal = OFF
+input bool InpInitShowCurExt   = true;  // Mặc định Current TF External = ON
+input bool InpInitShowHighExt  = false; // Mặc định Higher (+1 TF) External = OFF
+input bool InpInitShowHighInt  = false; // Mặc định Higher (+1 TF) Internal = OFF
+input bool InpAppendTfToLabel  = true;  // Gắn TF vào nhãn (VD: BOS H4, BOS D1)
+input int  InpSwingFontSize    = 8;     // Cỡ chữ External
+input int  InpInternalFontSize = 7;     // Cỡ chữ Internal
+
+input group "=== 2. Inside Bar (IB) & Outside Bar (OB) ==="
+input int    InpIOScanBars      = 1500;        // Số nến quét IB / OB
+input int    InpMinInsideBars   = 1;           // Số nến IB tối thiểu
+input bool   InpStrictInside    = true;        // IB strict (< / >)
+input bool   InpBreakByClose    = true;        // Phá vỡ xác nhận theo giá đóng cửa
+input bool   InpInitShowIB      = false;       // Mặc định vùng IB = OFF
+input bool   InpInitShowOB      = false;       // Mặc định vùng OB = OFF
+input color  InpIBColor         = clrDodgerBlue; // Màu vùng IB
+input color  InpOBColor         = clrGold;     // Màu vùng OB
+input bool   InpFillOBBox       = false;       // Tô nền vùng OB
+
+input group "=== 3. Panel Position ==="
+input int  InpPanelX           = 14;    // Vị trí X của Panel
+input int  InpPanelY           = 26;    // Vị trí Y của Panel
+
+double CurExtBiasBuffer[];
+double CurIntBiasBuffer[];
+double HighExtBiasBuffer[];
+double HighIntBiasBuffer[];
+
+struct SPivot
+{
+   double   currentLevel;
+   double   lastLevel;
+   bool     crossed;
+   datetime barTime;
+};
+
+struct SStructureEvent
+{
+   int      id;
+   string   timeframe;
+   string   structType;   // "CUR_EXT", "CUR_INT", "HIGH_EXT", "HIGH_INT"
+   string   tag;          // "BOS" hoặc "CHoCH"
+   int      bias;         // BULLISH (+1) hoặc BEARISH (-1)
+   double   level;
+   datetime pivotTime;
+   datetime breakTime;
+   string   lineObjName;
+   string   textObjName;
+};
+
+struct SIOZoneRecord
+{
+   int      id;
+   string   timeframe;
+   string   zoneType;     // "IB" hoặc "OB"
+   datetime startTime;
+   datetime endTime;
+   double   topPrice;
+   double   bottomPrice;
+   string   rectObjName;
+   string   labelObjName;
+};
+
+//--- Current TF state
+SPivot g_curExtHigh, g_curExtLow;
+SPivot g_curIntHigh,   g_curIntLow;
+int    g_curExtTrend = 0, g_curIntTrend = 0;
+int    g_curExtLeg   = 0, g_curPrevExtLeg = 0; bool g_curExtLegInit = false;
+int    g_curIntLeg   = 0, g_curPrevIntLeg = 0; bool g_curIntLegInit = false;
+
+//--- Higher (+1 TF) state
+SPivot g_highExtHigh, g_highExtLow;
+SPivot g_highIntHigh, g_highIntLow;
+int    g_highExtTrend = 0, g_highIntTrend = 0;
+int    g_highExtLeg   = 0, g_highPrevExtLeg = 0; bool g_highExtLegInit = false;
+int    g_highIntLeg   = 0, g_highPrevIntLeg = 0; bool g_highIntLegInit = false;
+
+//--- IB / OB state
+bool     g_inMother      = false;
+double   g_mHigh         = 0.0;
+double   g_mLow          = 0.0;
+datetime g_motherTime    = 0;
+int      g_insideCount   = 0;
+datetime g_lastInsideEnd = 0;
+
+datetime g_oStart[];
+double   g_oHigh[];
+double   g_oLow[];
+int      g_oCount = 0;
+
+datetime g_ioLastClosedBar = 0;
+datetime g_lastBar0Time    = 0;
+int      g_ioZoneSeq       = 0;
+SIOZoneRecord g_ioZones[];
+
+//--- SMC Events & toggles
+SStructureEvent g_events[];
+int    g_eventSeq       = 0;
+string g_dataPrefix     = "SMC_EVT_";
+string g_ioPrefix       = "SMC_IO_";
+string g_panelPrefix    = "SMC_PNL_";
+string g_btnCurIntName  = "SMC_PNL_BTN_CUR_INT";
+string g_btnCurExtName  = "SMC_PNL_BTN_CUR_EXT";
+string g_btnHighExtName = "SMC_PNL_BTN_HIGH_EXT";
+string g_btnHighIntName = "SMC_PNL_BTN_HIGH_INT";
+string g_btnIBName      = "SMC_PNL_BTN_IB";
+string g_btnOBName      = "SMC_PNL_BTN_OB";
+string g_lblCurBiasName = "SMC_PNL_LBL_CUR_BIAS";
+string g_lblHighBiasName= "SMC_PNL_LBL_HIGH_BIAS";
+
+ENUM_TIMEFRAMES g_curTf       = PERIOD_CURRENT;
+ENUM_TIMEFRAMES g_highTf      = PERIOD_CURRENT;
+string          g_curTfLabel  = "";
+string          g_highTfLabel = "";
+
+bool g_showCurInt  = false;
+bool g_showCurExt  = true;
+bool g_showHighExt = false;
+bool g_showHighInt = false;
+bool g_showIB      = false;
+bool g_showOB      = false;
+
+string TfShort(ENUM_TIMEFRAMES tf)
+{
+   if(tf == PERIOD_MN1)
+      return "MN";
+   string s = EnumToString(tf);
+   StringReplace(s, "PERIOD_", "");
+   return s;
+}
+
+string BiasText(int bias)
+{
+   if(bias == BULLISH) return "BULLISH";
+   if(bias == BEARISH) return "BEARISH";
+   return "NEUTRAL";
+}
+
+color BiasColor(int bias)
+{
+   if(bias == BULLISH) return LUX_GREEN;
+   if(bias == BEARISH) return LUX_RED;
+   return NEUTRAL_GRAY;
+}
+
+ENUM_TIMEFRAMES GetNextHigherTimeframe(ENUM_TIMEFRAMES tf)
+{
+   switch(tf)
+   {
+      case PERIOD_M5:  return PERIOD_M15;
+      case PERIOD_M15: return PERIOD_M30;
+      case PERIOD_M30: return PERIOD_H1;
+      case PERIOD_H1:  return PERIOD_H4;
+      case PERIOD_H4:  return PERIOD_D1;
+      case PERIOD_D1:  return PERIOD_W1;
+      case PERIOD_W1:  return PERIOD_MN1;
+      case PERIOD_MN1: return PERIOD_MN1;
+      default:         return PERIOD_D1;
+   }
+}
+
+string FmtId(int id)
+{
+   return StringFormat("%04d", id);
+}
+
+void DeleteStructureObjects()
+{
+   ObjectsDeleteAll(0, g_dataPrefix);
+   ObjectsDeleteAll(0, g_ioPrefix);
+}
+
+void DeletePanelObjects()
+{
+   ObjectsDeleteAll(0, g_panelPrefix);
+}
+
+void ResetIOState()
+{
+   g_inMother      = false;
+   g_mHigh         = 0.0;
+   g_mLow          = 0.0;
+   g_motherTime    = 0;
+   g_insideCount   = 0;
+   g_lastInsideEnd = 0;
+
+   g_oCount = 0;
+   ArrayResize(g_oStart, 0);
+   ArrayResize(g_oHigh,  0);
+   ArrayResize(g_oLow,   0);
+
+   g_ioLastClosedBar = 0;
+   g_ioZoneSeq       = 0;
+   ArrayResize(g_ioZones, 0);
+   ObjectsDeleteAll(0, g_ioPrefix);
+}
+
+void ResetAllState()
+{
+   ZeroMemory(g_curExtHigh);
+   ZeroMemory(g_curExtLow);
+   ZeroMemory(g_curIntHigh);
+   ZeroMemory(g_curIntLow);
+   ZeroMemory(g_highExtHigh);
+   ZeroMemory(g_highExtLow);
+   ZeroMemory(g_highIntHigh);
+   ZeroMemory(g_highIntLow);
+
+   g_curExtTrend  = 0;
+   g_curIntTrend  = 0;
+   g_highExtTrend = 0;
+   g_highIntTrend = 0;
+
+   g_curExtLeg  = 0; g_curPrevExtLeg  = 0; g_curExtLegInit  = false;
+   g_curIntLeg  = 0; g_curPrevIntLeg  = 0; g_curIntLegInit  = false;
+   g_highExtLeg = 0; g_highPrevExtLeg = 0; g_highExtLegInit = false;
+   g_highIntLeg = 0; g_highPrevIntLeg = 0; g_highIntLegInit = false;
+
+   ArrayResize(g_events, 0);
+   g_eventSeq = 0;
+   DeleteStructureObjects();
+   ResetIOState();
+}
+
+double MaxHighSeries(const double &high[], int start_idx, int count, int total)
+{
+   if(count <= 0 || start_idx < 0 || start_idx >= total)
+      return -DBL_MAX;
+   int end_idx = MathMin(total - 1, start_idx + count - 1);
+   double m = high[start_idx];
+   for(int i = start_idx + 1; i <= end_idx; i++)
+      if(high[i] > m) m = high[i];
+   return m;
+}
+
+double MinLowSeries(const double &low[], int start_idx, int count, int total)
+{
+   if(count <= 0 || start_idx < 0 || start_idx >= total)
+      return DBL_MAX;
+   int end_idx = MathMin(total - 1, start_idx + count - 1);
+   double m = low[start_idx];
+   for(int i = start_idx + 1; i <= end_idx; i++)
+      if(low[i] < m) m = low[i];
+   return m;
+}
+
+int CalcLegSeries(int size, int idx, const double &high[], const double &low[], int total, int &leg_state)
+{
+   if(idx + size >= total)
+      return leg_state;
+
+   double hi_after = MaxHighSeries(high, idx, size, total);
+   double lo_after = MinLowSeries(low,   idx, size, total);
+
+   if(high[idx + size] > hi_after)
+      leg_state = BEARISH_LEG;
+   else if(low[idx + size] < lo_after)
+      leg_state = BULLISH_LEG;
+
+   return leg_state;
+}
+
+void StepPivotSeries(int size, int idx, const datetime &time[], const double &high[], const double &low[],
+                     int total, int &leg_state, int &prev_leg, bool &leg_init,
+                     SPivot &pivHigh, SPivot &pivLow)
+{
+   if(idx + size >= total)
+      return;
+
+   int cur_leg = CalcLegSeries(size, idx, high, low, total, leg_state);
+   if(!leg_init)
+   {
+      prev_leg = cur_leg;
+      leg_init = true;
+      return;
+   }
+
+   int diff = cur_leg - prev_leg;
+   prev_leg = cur_leg;
+
+   if(diff == 1)
+   {
+      pivLow.lastLevel    = pivLow.currentLevel;
+      pivLow.currentLevel = low[idx + size];
+      pivLow.crossed      = false;
+      pivLow.barTime      = time[idx + size];
+   }
+   else if(diff == -1)
+   {
+      pivHigh.lastLevel    = pivHigh.currentLevel;
+      pivHigh.currentLevel = high[idx + size];
+      pivHigh.crossed      = false;
+      pivHigh.barTime      = time[idx + size];
+   }
+}
+
+bool ShouldDisplayEvent(const SStructureEvent &ev)
+{
+   if(ev.structType == "CUR_INT")
+      return g_showCurInt;
+   if(ev.structType == "CUR_EXT")
+      return g_showCurExt;
+   if(ev.structType == "HIGH_EXT")
+      return g_showHighExt;
+   if(ev.structType == "HIGH_INT")
+      return g_showHighInt;
+   return false;
+}
+
+void RenderSingleEvent(const SStructureEvent &ev)
+{
+   bool visible = ShouldDisplayEvent(ev);
+
+   if(ObjectFind(0, ev.lineObjName) < 0)
+   {
+      bool isInt = (ev.structType == "CUR_INT" || ev.structType == "HIGH_INT");
+      color clr  = (ev.bias == BULLISH) ? LUX_GREEN : LUX_RED;
+      ENUM_LINE_STYLE style = isInt ? STYLE_DOT : STYLE_SOLID;
+      int width = 1;
+
+      ObjectCreate(0, ev.lineObjName, OBJ_TREND, 0, ev.pivotTime, ev.level, ev.breakTime, ev.level);
+      ObjectSetInteger(0, ev.lineObjName, OBJPROP_COLOR, clr);
+      ObjectSetInteger(0, ev.lineObjName, OBJPROP_STYLE, style);
+      ObjectSetInteger(0, ev.lineObjName, OBJPROP_WIDTH, width);
+      ObjectSetInteger(0, ev.lineObjName, OBJPROP_RAY_RIGHT, false);
+      ObjectSetInteger(0, ev.lineObjName, OBJPROP_BACK, true);
+      ObjectSetInteger(0, ev.lineObjName, OBJPROP_SELECTABLE, false);
+
+      datetime span    = ev.breakTime - ev.pivotTime;
+      datetime t_label = ev.pivotTime + (datetime)(span / 2);
+
+      if(ev.structType == "HIGH_EXT" || ev.structType == "HIGH_INT")
+         t_label = ev.pivotTime + (datetime)(span * 28 / 100);
+      else if(ev.structType == "CUR_EXT")
+         t_label = ev.pivotTime + (datetime)(span * 72 / 100);
+
+      int font_sz  = isInt ? InpInternalFontSize : InpSwingFontSize;
+      bool bull_br = (ev.bias == BULLISH);
+
+      string labelText = InpAppendTfToLabel ? (ev.tag + " " + ev.timeframe) : ev.tag;
+
+      ObjectCreate(0, ev.textObjName, OBJ_TEXT, 0, t_label, ev.level);
+      ObjectSetString(0, ev.textObjName, OBJPROP_TEXT, " " + labelText + " ");
+      ObjectSetString(0, ev.textObjName, OBJPROP_FONT, "Arial");
+      ObjectSetInteger(0, ev.textObjName, OBJPROP_FONTSIZE, font_sz);
+      ObjectSetInteger(0, ev.textObjName, OBJPROP_COLOR, clr);
+      ObjectSetInteger(0, ev.textObjName, OBJPROP_ANCHOR, bull_br ? ANCHOR_LOWER : ANCHOR_UPPER);
+      ObjectSetInteger(0, ev.textObjName, OBJPROP_BACK, false);
+      ObjectSetInteger(0, ev.textObjName, OBJPROP_SELECTABLE, false);
+   }
+
+   ObjectSetInteger(0, ev.lineObjName, OBJPROP_TIMEFRAMES, visible ? OBJ_ALL_PERIODS : OBJ_NO_PERIODS);
+   ObjectSetInteger(0, ev.textObjName, OBJPROP_TIMEFRAMES, visible ? OBJ_ALL_PERIODS : OBJ_NO_PERIODS);
+}
+
+void RenderSingleIOZone(const SIOZoneRecord &z)
+{
+   bool visible = (z.zoneType == "IB") ? g_showIB : g_showOB;
+   color zColor = (z.zoneType == "IB") ? InpIBColor : InpOBColor;
+   bool fillBox = (z.zoneType == "IB") ? true : InpFillOBBox;
+
+   if(ObjectFind(0, z.rectObjName) < 0)
+   {
+      ObjectCreate(0, z.rectObjName, OBJ_RECTANGLE, 0, z.startTime, z.topPrice, z.endTime, z.bottomPrice);
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_COLOR, zColor);
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_STYLE, fillBox ? STYLE_SOLID : STYLE_DASH);
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_WIDTH, fillBox ? 1 : 2);
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_FILL, fillBox);
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_BACK, true);
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_HIDDEN, true);
+   }
+   else
+   {
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_TIME, 0, z.startTime);
+      ObjectSetInteger(0, z.rectObjName, OBJPROP_TIME, 1, z.endTime);
+      ObjectSetDouble(0,  z.rectObjName, OBJPROP_PRICE, 0, z.topPrice);
+      ObjectSetDouble(0,  z.rectObjName, OBJPROP_PRICE, 1, z.bottomPrice);
+   }
+
+   datetime tMid = z.startTime + (datetime)((z.endTime - z.startTime) / 2);
+   if(ObjectFind(0, z.labelObjName) < 0)
+   {
+      ObjectCreate(0, z.labelObjName, OBJ_TEXT, 0, tMid, z.topPrice);
+      ObjectSetString(0, z.labelObjName, OBJPROP_TEXT, " " + z.zoneType + " ");
+      ObjectSetString(0, z.labelObjName, OBJPROP_FONT, "Arial");
+      ObjectSetInteger(0, z.labelObjName, OBJPROP_FONTSIZE, 7);
+      ObjectSetInteger(0, z.labelObjName, OBJPROP_COLOR, zColor);
+      ObjectSetInteger(0, z.labelObjName, OBJPROP_ANCHOR, ANCHOR_LOWER);
+      ObjectSetInteger(0, z.labelObjName, OBJPROP_BACK, false);
+      ObjectSetInteger(0, z.labelObjName, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, z.labelObjName, OBJPROP_HIDDEN, true);
+   }
+   else
+   {
+      ObjectSetInteger(0, z.labelObjName, OBJPROP_TIME, 0, tMid);
+      ObjectSetDouble(0,  z.labelObjName, OBJPROP_PRICE, 0, z.topPrice);
+   }
+
+   ObjectSetInteger(0, z.rectObjName,  OBJPROP_TIMEFRAMES, visible ? OBJ_ALL_PERIODS : OBJ_NO_PERIODS);
+   ObjectSetInteger(0, z.labelObjName, OBJPROP_TIMEFRAMES, visible ? OBJ_ALL_PERIODS : OBJ_NO_PERIODS);
+}
+
+void UpsertIOZone(string zType, datetime tStart, datetime tEnd, double topPrice, double bottomPrice)
+{
+   string keyName = g_ioPrefix + g_curTfLabel + "_" + zType + "_" + IntegerToString((long)tStart);
+   string rName   = keyName + "_RC";
+   string lName   = keyName + "_TX";
+
+   int idxFound = -1;
+   for(int i = 0; i < ArraySize(g_ioZones); i++)
+   {
+      if(g_ioZones[i].rectObjName == rName)
+      {
+         idxFound = i;
+         break;
+      }
+   }
+
+   if(idxFound >= 0)
+   {
+      g_ioZones[idxFound].endTime     = tEnd;
+      g_ioZones[idxFound].topPrice    = topPrice;
+      g_ioZones[idxFound].bottomPrice = bottomPrice;
+      RenderSingleIOZone(g_ioZones[idxFound]);
+      return;
+   }
+
+   g_ioZoneSeq++;
+   SIOZoneRecord rec;
+   rec.id           = g_ioZoneSeq;
+   rec.timeframe    = g_curTfLabel;
+   rec.zoneType     = zType;
+   rec.startTime    = tStart;
+   rec.endTime      = tEnd;
+   rec.topPrice     = topPrice;
+   rec.bottomPrice  = bottomPrice;
+   rec.rectObjName  = rName;
+   rec.labelObjName = lName;
+
+   int sz = ArraySize(g_ioZones);
+   ArrayResize(g_ioZones, sz + 1);
+   g_ioZones[sz] = rec;
+
+   RenderSingleIOZone(rec);
+}
+
+void RefreshLiveIOZones(const datetime &time[])
+{
+   const int per = PeriodSeconds();
+
+   if(g_inMother && g_insideCount >= InpMinInsideBars && g_lastInsideEnd > 0)
+      UpsertIOZone("IB", g_motherTime, g_lastInsideEnd + per, g_mHigh, g_mLow);
+
+   for(int k = 0; k < g_oCount; k++)
+      UpsertIOZone("OB", g_oStart[k], time[1] + per, g_oHigh[k], g_oLow[k]);
+}
+
+void ApplyVisibilityToAllEvents()
+{
+   int n = ArraySize(g_events);
+   for(int i = 0; i < n; i++)
+      RenderSingleEvent(g_events[i]);
+
+   if(g_lastBar0Time > 0)
+   {
+      datetime liveTimes[2];
+      liveTimes[0] = g_lastBar0Time;
+      liveTimes[1] = (g_ioLastClosedBar > 0) ? g_ioLastClosedBar : (g_lastBar0Time - PeriodSeconds());
+      RefreshLiveIOZones(liveTimes);
+   }
+
+   int m = ArraySize(g_ioZones);
+   for(int j = 0; j < m; j++)
+      RenderSingleIOZone(g_ioZones[j]);
+
+   ChartRedraw(0);
+}
+
+void ProcessIOBar(const int i, const datetime &time[], const double &high[],
+                  const double &low[], const double &close[], const int total)
+{
+   const int per = PeriodSeconds();
+
+   if(g_inMother)
+   {
+      bool inside = InpStrictInside
+                    ? (high[i] <  g_mHigh && low[i] >  g_mLow)
+                    : (high[i] <= g_mHigh && low[i] >= g_mLow);
+
+      bool broken = InpBreakByClose
+                    ? (close[i] > g_mHigh || close[i] < g_mLow)
+                    : !inside;
+
+      if(!broken)
+      {
+         if(inside)
+            g_insideCount++;
+         g_lastInsideEnd = time[i];
+      }
+      else
+      {
+         if(g_insideCount >= InpMinInsideBars && g_lastInsideEnd > 0)
+            UpsertIOZone("IB", g_motherTime, g_lastInsideEnd + per, g_mHigh, g_mLow);
+
+         g_inMother      = false;
+         g_insideCount   = 0;
+         g_lastInsideEnd = 0;
+      }
+   }
+
+   for(int k = g_oCount - 1; k >= 0; k--)
+   {
+      bool outBroken = InpBreakByClose
+                       ? (close[i] > g_oHigh[k] || close[i] < g_oLow[k])
+                       : (high[i] > g_oHigh[k] || low[i] < g_oLow[k]);
+
+      if(outBroken)
+      {
+         UpsertIOZone("OB", g_oStart[k], time[i], g_oHigh[k], g_oLow[k]);
+         for(int m = k; m < g_oCount - 1; m++)
+         {
+            g_oStart[m] = g_oStart[m + 1];
+            g_oHigh[m]  = g_oHigh[m + 1];
+            g_oLow[m]   = g_oLow[m + 1];
+         }
+         g_oCount--;
+      }
+   }
+   if(g_oCount != ArraySize(g_oStart))
+   {
+      ArrayResize(g_oStart, g_oCount);
+      ArrayResize(g_oHigh,  g_oCount);
+      ArrayResize(g_oLow,   g_oCount);
+   }
+
+   if(i + 1 < total)
+   {
+      if(high[i] > high[i + 1] && low[i] < low[i + 1])
+      {
+         ArrayResize(g_oStart, g_oCount + 1);
+         ArrayResize(g_oHigh,  g_oCount + 1);
+         ArrayResize(g_oLow,   g_oCount + 1);
+         g_oStart[g_oCount] = time[i];
+         g_oHigh[g_oCount]  = high[i];
+         g_oLow[g_oCount]   = low[i];
+         g_oCount++;
+      }
+   }
+
+   if(!g_inMother)
+   {
+      g_inMother      = true;
+      g_mHigh         = high[i];
+      g_mLow          = low[i];
+      g_motherTime    = time[i];
+      g_insideCount   = 0;
+      g_lastInsideEnd = 0;
+   }
+}
+
+void UpdateIOZones(const int rates_total, const datetime &time[],
+                   const double &high[], const double &low[], const double &close[])
+{
+   g_lastBar0Time = time[0];
+
+   int maxAvail = MathMax(1, rates_total - 2);
+   int scanBars = (InpIOScanBars > 0) ? MathMin(maxAvail, InpIOScanBars) : maxAvail;
+
+   if(g_ioLastClosedBar == 0 || ArraySize(g_ioZones) == 0)
+   {
+      ResetIOState();
+      for(int i = scanBars; i >= 1; i--)
+         ProcessIOBar(i, time, high, low, close, rates_total);
+      RefreshLiveIOZones(time);
+      g_ioLastClosedBar = time[1];
+      return;
+   }
+
+   if(time[1] == g_ioLastClosedBar)
+   {
+      RefreshLiveIOZones(time);
+      return;
+   }
+
+   int foundIdx = -1;
+   int maxLook = MathMin(rates_total - 1, 100);
+   for(int s = 2; s <= maxLook; s++)
+   {
+      if(time[s] == g_ioLastClosedBar)
+      {
+         foundIdx = s;
+         break;
+      }
+   }
+
+   if(foundIdx < 0)
+   {
+      ResetIOState();
+      for(int i = scanBars; i >= 1; i--)
+         ProcessIOBar(i, time, high, low, close, rates_total);
+   }
+   else
+   {
+      for(int i = foundIdx - 1; i >= 1; i--)
+         ProcessIOBar(i, time, high, low, close, rates_total);
+   }
+
+   RefreshLiveIOZones(time);
+   g_ioLastClosedBar = time[1];
+}
+
+void AddStructureEvent(string tfLabel, string sType, string tag, int new_bias,
+                       double level, datetime t_pivot, datetime t_break)
+{
+   if(t_pivot <= 0 || t_break <= 0)
+      return;
+
+   g_eventSeq++;
+   string idStr  = FmtId(g_eventSeq);
+   string baseId = g_dataPrefix + tfLabel + "_" + sType + "_" + idStr + "_" + tag;
+
+   SStructureEvent ev;
+   ev.id          = g_eventSeq;
+   ev.timeframe   = tfLabel;
+   ev.structType  = sType;
+   ev.tag         = tag;
+   ev.bias        = new_bias;
+   ev.level       = level;
+   ev.pivotTime   = t_pivot;
+   ev.breakTime   = t_break;
+   ev.lineObjName = baseId + "_LN";
+   ev.textObjName = baseId + "_TX";
+
+   int sz = ArraySize(g_events);
+   ArrayResize(g_events, sz + 1);
+   g_events[sz] = ev;
+
+   RenderSingleEvent(ev);
+}
+
+void StepTrendSeries(string tfLabel, string sType, int idx,
+                     const datetime &time[], const double &close[], int total,
+                     SPivot &pivHigh, SPivot &pivLow, int &trend_bias,
+                     bool checkUniqueVsCurExt = false)
+{
+   if(idx < 0 || idx + 1 >= total)
+      return;
+
+   bool uniqBull = checkUniqueVsCurExt ? (pivHigh.currentLevel != g_curExtHigh.currentLevel) : true;
+   if(pivHigh.currentLevel > 0.0 && !pivHigh.crossed && uniqBull)
+   {
+      if(close[idx + 1] <= pivHigh.currentLevel && close[idx] > pivHigh.currentLevel)
+      {
+         string tag = (trend_bias == BEARISH) ? "CHoCH" : "BOS";
+         pivHigh.crossed = true;
+         trend_bias      = BULLISH;
+         AddStructureEvent(tfLabel, sType, tag, BULLISH, pivHigh.currentLevel, pivHigh.barTime, time[idx]);
+      }
+   }
+
+   bool uniqBear = checkUniqueVsCurExt ? (pivLow.currentLevel != g_curExtLow.currentLevel) : true;
+   if(pivLow.currentLevel > 0.0 && !pivLow.crossed && uniqBear)
+   {
+      if(close[idx + 1] >= pivLow.currentLevel && close[idx] < pivLow.currentLevel)
+      {
+         string tag = (trend_bias == BULLISH) ? "CHoCH" : "BOS";
+         pivLow.crossed = true;
+         trend_bias     = BEARISH;
+         AddStructureEvent(tfLabel, sType, tag, BEARISH, pivLow.currentLevel, pivLow.barTime, time[idx]);
+      }
+   }
+}
+
+void ProcessHigherTimeframe(datetime upToTime, double &outHighExtBias, double &outHighIntBias)
+{
+   if(g_highTf == g_curTf)
+   {
+      outHighExtBias = (double)g_curExtTrend;
+      outHighIntBias = (double)g_curIntTrend;
+      return;
+   }
+
+   int maxLookback = MathMax(InpHighExtLength, InpHighIntLength) + 3;
+   MqlRates ext_rates[];
+   ArraySetAsSeries(ext_rates, true);
+
+   int copied = CopyRates(_Symbol, g_highTf, 0, 500, ext_rates);
+   if(copied <= maxLookback)
+   {
+      outHighExtBias = (double)g_highExtTrend;
+      outHighIntBias = (double)g_highIntTrend;
+      return;
+   }
+
+   int valid_count = 0;
+   for(int i = 0; i < copied; i++)
+   {
+      if(ext_rates[i].time <= upToTime)
+         valid_count++;
+   }
+
+   if(valid_count <= maxLookback)
+   {
+      outHighExtBias = (double)g_highExtTrend;
+      outHighIntBias = (double)g_highIntTrend;
+      return;
+   }
+
+   datetime ext_time[];
+   double   ext_high[], ext_low[], ext_close[];
+   ArrayResize(ext_time,  valid_count);
+   ArrayResize(ext_high,  valid_count);
+   ArrayResize(ext_low,   valid_count);
+   ArrayResize(ext_close, valid_count);
+
+   int k = 0;
+   for(int i = 0; i < copied && k < valid_count; i++)
+   {
+      if(ext_rates[i].time <= upToTime)
+      {
+         ext_time[k]  = ext_rates[i].time;
+         ext_high[k]  = ext_rates[i].high;
+         ext_low[k]   = ext_rates[i].low;
+         ext_close[k] = ext_rates[i].close;
+         k++;
+      }
+   }
+
+   ZeroMemory(g_highExtHigh);
+   ZeroMemory(g_highExtLow);
+   ZeroMemory(g_highIntHigh);
+   ZeroMemory(g_highIntLow);
+   g_highExtTrend = 0;
+   g_highIntTrend = 0;
+   g_highExtLeg = 0; g_highPrevExtLeg = 0; g_highExtLegInit = false;
+   g_highIntLeg = 0; g_highPrevIntLeg = 0; g_highIntLegInit = false;
+
+   for(int i = valid_count - 2; i >= 0; i--)
+   {
+      StepPivotSeries(InpHighExtLength, i, ext_time, ext_high, ext_low, valid_count,
+                      g_highExtLeg, g_highPrevExtLeg, g_highExtLegInit, g_highExtHigh, g_highExtLow);
+      StepPivotSeries(InpHighIntLength, i, ext_time, ext_high, ext_low, valid_count,
+                      g_highIntLeg, g_highPrevIntLeg, g_highIntLegInit, g_highIntHigh, g_highIntLow);
+
+      StepTrendSeries(g_highTfLabel, "HIGH_EXT", i, ext_time, ext_close, valid_count,
+                      g_highExtHigh, g_highExtLow, g_highExtTrend, false);
+      StepTrendSeries(g_highTfLabel, "HIGH_INT", i, ext_time, ext_close, valid_count,
+                      g_highIntHigh, g_highIntLow, g_highIntTrend, false);
+   }
+
+   outHighExtBias = (double)g_highExtTrend;
+   outHighIntBias = (double)g_highIntTrend;
+}
+
+void UpdateButtonAppearance(string name, string caption, bool active)
+{
+   if(ObjectFind(0, name) < 0)
+      return;
+
+   ObjectSetString(0, name, OBJPROP_TEXT, caption);
+   ObjectSetInteger(0, name, OBJPROP_STATE, false);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, active ? BTN_ON_BG : BTN_OFF_BG);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, active ? BTN_TEXT_ON : BTN_TEXT_OFF);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, PANEL_BORDER);
+}
+
+void UpdateBiasLabels()
+{
+   int curBias  = (g_curExtTrend != 0) ? g_curExtTrend : g_curIntTrend;
+   int highBias = (g_highExtTrend != 0) ? g_highExtTrend : g_highIntTrend;
+
+   if(ObjectFind(0, g_lblCurBiasName) >= 0)
+   {
+      ObjectSetString(0, g_lblCurBiasName, OBJPROP_TEXT, g_curTfLabel + ": " + BiasText(curBias));
+      ObjectSetInteger(0, g_lblCurBiasName, OBJPROP_COLOR, BiasColor(curBias));
+   }
+
+   if(ObjectFind(0, g_lblHighBiasName) >= 0)
+   {
+      ObjectSetString(0, g_lblHighBiasName, OBJPROP_TEXT, g_highTfLabel + ": " + BiasText(highBias));
+      ObjectSetInteger(0, g_lblHighBiasName, OBJPROP_COLOR, BiasColor(highBias));
+   }
+}
+
+void CreateSingleButton(string name, int x, int y, int w, int h)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_BUTTON, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetString(0,  name, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 8);
+}
+
+void CreateOrUpdatePanel()
+{
+   int x = InpPanelX;
+   int y = InpPanelY;
+   int w = 176;
+   int h = 172;
+
+   string bgName    = g_panelPrefix + "BG";
+   string titleName = g_panelPrefix + "TITLE";
+
+   if(ObjectFind(0, bgName) < 0)
+   {
+      ObjectCreate(0, bgName, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, bgName, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, bgName, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, bgName, OBJPROP_BACK, false);
+   }
+   ObjectSetInteger(0, bgName, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, bgName, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, bgName, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, bgName, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, bgName, OBJPROP_BGCOLOR, PANEL_BG);
+   ObjectSetInteger(0, bgName, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, bgName, OBJPROP_COLOR, PANEL_BORDER);
+
+   if(ObjectFind(0, titleName) < 0)
+   {
+      ObjectCreate(0, titleName, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, titleName, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, titleName, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, titleName, OBJPROP_BACK, false);
+   }
+   ObjectSetInteger(0, titleName, OBJPROP_XDISTANCE, x + 8);
+   ObjectSetInteger(0, titleName, OBJPROP_YDISTANCE, y + 6);
+   ObjectSetString(0, titleName, OBJPROP_TEXT, "SMC " + g_curTfLabel + " (+" + g_highTfLabel + ")");
+   ObjectSetString(0, titleName, OBJPROP_FONT, "Arial Bold");
+   ObjectSetInteger(0, titleName, OBJPROP_FONTSIZE, 8);
+   ObjectSetInteger(0, titleName, OBJPROP_COLOR, clrSilver);
+
+   CreateSingleButton(g_btnCurIntName,  x + 8, y + 24,  w - 16, 20);
+   CreateSingleButton(g_btnCurExtName,  x + 8, y + 48,  w - 16, 20);
+   CreateSingleButton(g_btnHighExtName, x + 8, y + 72,  w - 16, 20);
+   CreateSingleButton(g_btnHighIntName, x + 8, y + 96,  w - 16, 20);
+
+   int halfW = (w - 20) / 2;
+   CreateSingleButton(g_btnIBName, x + 8,          y + 120, halfW, 20);
+   CreateSingleButton(g_btnOBName, x + 12 + halfW, y + 120, halfW, 20);
+
+   if(ObjectFind(0, g_lblCurBiasName) < 0)
+   {
+      ObjectCreate(0, g_lblCurBiasName, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, g_lblCurBiasName, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, g_lblCurBiasName, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, g_lblCurBiasName, OBJPROP_BACK, false);
+   }
+   ObjectSetInteger(0, g_lblCurBiasName, OBJPROP_XDISTANCE, x + 8);
+   ObjectSetInteger(0, g_lblCurBiasName, OBJPROP_YDISTANCE, y + 143);
+   ObjectSetString(0, g_lblCurBiasName, OBJPROP_FONT, "Arial Bold");
+   ObjectSetInteger(0, g_lblCurBiasName, OBJPROP_FONTSIZE, 8);
+
+   if(ObjectFind(0, g_lblHighBiasName) < 0)
+   {
+      ObjectCreate(0, g_lblHighBiasName, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, g_lblHighBiasName, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, g_lblHighBiasName, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, g_lblHighBiasName, OBJPROP_BACK, false);
+   }
+   ObjectSetInteger(0, g_lblHighBiasName, OBJPROP_XDISTANCE, x + 8);
+   ObjectSetInteger(0, g_lblHighBiasName, OBJPROP_YDISTANCE, y + 156);
+   ObjectSetString(0, g_lblHighBiasName, OBJPROP_FONT, "Arial Bold");
+   ObjectSetInteger(0, g_lblHighBiasName, OBJPROP_FONTSIZE, 8);
+
+   UpdateButtonAppearance(g_btnCurIntName,
+                          (g_showCurInt ? "[ON]  " : "[OFF] ") + g_curTfLabel + " Internal",
+                          g_showCurInt);
+   UpdateButtonAppearance(g_btnCurExtName,
+                          (g_showCurExt ? "[ON]  " : "[OFF] ") + g_curTfLabel + " External",
+                          g_showCurExt);
+   UpdateButtonAppearance(g_btnHighExtName,
+                          (g_showHighExt ? "[ON]  " : "[OFF] ") + "External " + g_highTfLabel,
+                          g_showHighExt);
+   UpdateButtonAppearance(g_btnHighIntName,
+                          (g_showHighInt ? "[ON]  " : "[OFF] ") + "Internal " + g_highTfLabel,
+                          g_showHighInt);
+   UpdateButtonAppearance(g_btnIBName,
+                          (g_showIB ? "ON " : "OFF ") + "IB",
+                          g_showIB);
+   UpdateButtonAppearance(g_btnOBName,
+                          (g_showOB ? "ON " : "OFF ") + "OB",
+                          g_showOB);
+
+   UpdateBiasLabels();
+}
+
+int OnInit()
+{
+   g_curTf       = _Period;
+   g_highTf      = GetNextHigherTimeframe(g_curTf);
+   g_curTfLabel  = TfShort(g_curTf);
+   g_highTfLabel = TfShort(g_highTf);
+
+   g_showCurInt  = InpInitShowInt;
+   g_showCurExt  = InpInitShowCurExt;
+   g_showHighExt = InpInitShowHighExt;
+   g_showHighInt = InpInitShowHighInt;
+   g_showIB      = InpInitShowIB;
+   g_showOB      = InpInitShowOB;
+
+   SetIndexBuffer(0, CurExtBiasBuffer,  INDICATOR_DATA);
+   SetIndexBuffer(1, CurIntBiasBuffer,  INDICATOR_DATA);
+   SetIndexBuffer(2, HighExtBiasBuffer, INDICATOR_DATA);
+   SetIndexBuffer(3, HighIntBiasBuffer, INDICATOR_DATA);
+
+   ResetAllState();
+   CreateOrUpdatePanel();
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   DeleteStructureObjects();
+   DeletePanelObjects();
+}
+
+void OnChartEvent(const int id,
+                  const long &lparam,
+                  const double &dparam,
+                  const string &sparam)
+{
+   if(id == CHARTEVENT_OBJECT_CLICK)
+   {
+      if(sparam == g_btnCurIntName)
+      {
+         g_showCurInt = !g_showCurInt;
+         CreateOrUpdatePanel();
+         ApplyVisibilityToAllEvents();
+      }
+      else if(sparam == g_btnCurExtName)
+      {
+         g_showCurExt = !g_showCurExt;
+         CreateOrUpdatePanel();
+         ApplyVisibilityToAllEvents();
+      }
+      else if(sparam == g_btnHighExtName)
+      {
+         g_showHighExt = !g_showHighExt;
+         CreateOrUpdatePanel();
+         ApplyVisibilityToAllEvents();
+      }
+      else if(sparam == g_btnHighIntName)
+      {
+         g_showHighInt = !g_showHighInt;
+         CreateOrUpdatePanel();
+         ApplyVisibilityToAllEvents();
+      }
+      else if(sparam == g_btnIBName)
+      {
+         g_showIB = !g_showIB;
+         CreateOrUpdatePanel();
+         ApplyVisibilityToAllEvents();
+      }
+      else if(sparam == g_btnOBName)
+      {
+         g_showOB = !g_showOB;
+         CreateOrUpdatePanel();
+         ApplyVisibilityToAllEvents();
+      }
+   }
+}
+
+int OnCalculate(const int rates_total,
+                const int prev_calculated,
+                const datetime &time[],
+                const double &open[],
+                const double &high[],
+                const double &low[],
+                const double &close[],
+                const long &tick_volume[],
+                const long &volume[],
+                const int &spread[])
+{
+   int need = MathMax(InpSwingLength, InpInternalLength) + 3;
+   if(rates_total <= need)
+      return 0;
+
+   ArraySetAsSeries(time, true);
+   ArraySetAsSeries(open, true);
+   ArraySetAsSeries(high, true);
+   ArraySetAsSeries(low, true);
+   ArraySetAsSeries(close, true);
+   ArraySetAsSeries(CurExtBiasBuffer,  true);
+   ArraySetAsSeries(CurIntBiasBuffer,  true);
+   ArraySetAsSeries(HighExtBiasBuffer, true);
+   ArraySetAsSeries(HighIntBiasBuffer, true);
+
+   if(prev_calculated <= 0 || prev_calculated > rates_total)
+   {
+      ResetAllState();
+      for(int idx = rates_total - 2; idx >= 0; idx--)
+      {
+         StepPivotSeries(InpSwingLength, idx, time, high, low, rates_total,
+                         g_curExtLeg, g_curPrevExtLeg, g_curExtLegInit, g_curExtHigh, g_curExtLow);
+         StepPivotSeries(InpInternalLength, idx, time, high, low, rates_total,
+                         g_curIntLeg, g_curPrevIntLeg, g_curIntLegInit, g_curIntHigh, g_curIntLow);
+
+         StepTrendSeries(g_curTfLabel, "CUR_EXT", idx, time, close, rates_total,
+                         g_curExtHigh, g_curExtLow, g_curExtTrend, false);
+         StepTrendSeries(g_curTfLabel, "CUR_INT", idx, time, close, rates_total,
+                         g_curIntHigh, g_curIntLow, g_curIntTrend, true);
+
+         CurExtBiasBuffer[idx]  = (double)g_curExtTrend;
+         CurIntBiasBuffer[idx]  = (double)g_curIntTrend;
+         HighExtBiasBuffer[idx] = (double)g_highExtTrend;
+         HighIntBiasBuffer[idx] = (double)g_highIntTrend;
+      }
+
+      double latestHighExtBias = (double)g_highExtTrend;
+      double latestHighIntBias = (double)g_highIntTrend;
+      ProcessHigherTimeframe(time[0], latestHighExtBias, latestHighIntBias);
+      HighExtBiasBuffer[0] = latestHighExtBias;
+      HighIntBiasBuffer[0] = latestHighIntBias;
+      UpdateIOZones(rates_total, time, high, low, close);
+      UpdateBiasLabels();
+      return rates_total;
+   }
+
+   int start_idx = MathMin(rates_total - prev_calculated + 1, rates_total - 2);
+   if(start_idx < 0) start_idx = 0;
+
+   for(int idx = start_idx; idx >= 0; idx--)
+   {
+      StepPivotSeries(InpSwingLength, idx, time, high, low, rates_total,
+                      g_curExtLeg, g_curPrevExtLeg, g_curExtLegInit, g_curExtHigh, g_curExtLow);
+      StepPivotSeries(InpInternalLength, idx, time, high, low, rates_total,
+                      g_curIntLeg, g_curPrevIntLeg, g_curIntLegInit, g_curIntHigh, g_curIntLow);
+
+      StepTrendSeries(g_curTfLabel, "CUR_EXT", idx, time, close, rates_total,
+                      g_curExtHigh, g_curExtLow, g_curExtTrend, false);
+      StepTrendSeries(g_curTfLabel, "CUR_INT", idx, time, close, rates_total,
+                      g_curIntHigh, g_curIntLow, g_curIntTrend, true);
+
+      CurExtBiasBuffer[idx]  = (double)g_curExtTrend;
+      CurIntBiasBuffer[idx]  = (double)g_curIntTrend;
+      HighExtBiasBuffer[idx] = (double)g_highExtTrend;
+      HighIntBiasBuffer[idx] = (double)g_highIntTrend;
+   }
+
+   double latestHighExtBias = (double)g_highExtTrend;
+   double latestHighIntBias = (double)g_highIntTrend;
+   ProcessHigherTimeframe(time[0], latestHighExtBias, latestHighIntBias);
+   HighExtBiasBuffer[0] = latestHighExtBias;
+   HighIntBiasBuffer[0] = latestHighIntBias;
+   UpdateIOZones(rates_total, time, high, low, close);
+   UpdateBiasLabels();
+
+   return rates_total;
+}
