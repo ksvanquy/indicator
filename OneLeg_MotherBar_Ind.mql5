@@ -1,0 +1,233 @@
+//+------------------------------------------------------------------+
+//|                                    Inside_Outside_Zones_Ind.mq5  |
+//|     Present (800 nến - vẽ mọi vùng) & Historical (10000 nến)     |
+//+------------------------------------------------------------------+
+#property copyright "OneLeg Trading System"
+#property version   "2.50"
+#property indicator_chart_window
+#property indicator_buffers 1
+#property indicator_plots   0
+
+enum ENUM_VIEW_MODE
+{
+   VIEW_PRESENT    = 0, // Present (mọi vùng trong 800 nến gần nhất)
+   VIEW_HISTORICAL = 1  // Historical (vùng đã kết thúc/phá vỡ trong 10000 nến)
+};
+
+//--- Input Parameters
+input group "=== 1. Chế độ xem & Giới hạn nến ==="
+input ENUM_VIEW_MODE InpViewMode        = VIEW_PRESENT; // Chế độ xem (Present / Historical)
+input int            InpPresentBars     = 800;          // Số nến tối đa cho Present
+input int            InpHistoricalBars  = 10000;        // Số nến tối đa cho Historical
+input int            InpMinInsideBars   = 1;            // Số nến Inside Bar tối thiểu
+input bool           InpShowInsideZone  = true;         // Vẽ vùng Inside Bar (Nến Mẹ - Nến Con)
+input bool           InpShowOutsideZone = true;         // Vẽ vùng Outside Bar
+
+input group "=== 2. Màu sắc & Kiểu hiển thị ==="
+input color          InpInsideColor     = clrDodgerBlue;// Màu vùng Inside Bar
+input color          InpOutsideColor    = clrGold;      // Màu viền vùng Outside Bar
+input bool           InpFillOutsideBox  = false;        // Tô nền vùng Outside Bar (false = chỉ viền)
+
+//--- Dummy Buffer
+double DummyBuffer[];
+
+//--- Global Variables
+string g_prefix = "IOZoneInd_";
+
+//+------------------------------------------------------------------+
+//| Lấy số nến quét theo chế độ xem                                 |
+//+------------------------------------------------------------------+
+int GetScanBarsByMode(const int rates_total)
+{
+   int maxAvailable = MathMax(0, rates_total - 2);
+   int targetBars   = (InpViewMode == VIEW_HISTORICAL) ? InpHistoricalBars : InpPresentBars;
+
+   if(targetBars <= 0)
+      targetBars = maxAvailable;
+
+   return(MathMin(maxAvailable, targetBars));
+}
+
+//+------------------------------------------------------------------+
+//| Custom indicator initialization function                         |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   SetIndexBuffer(0, DummyBuffer, INDICATOR_CALCULATIONS);
+   ArraySetAsSeries(DummyBuffer, true);
+   IndicatorSetString(INDICATOR_SHORTNAME, "Inside & Outside Zones (v2.50)");
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Custom indicator deinitialization function                       |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   ObjectsDeleteAll(0, g_prefix);
+   ChartRedraw(0);
+}
+
+//+------------------------------------------------------------------+
+//| Custom indicator iteration function                              |
+//+------------------------------------------------------------------+
+int OnCalculate(const int rates_total,
+                const int prev_calculated,
+                const datetime &time[],
+                const double &open[],
+                const double &high[],
+                const double &low[],
+                const double &close[],
+                const long &tick_volume[],
+                const long &volume[],
+                const int &spread[])
+{
+   if(rates_total < 4) return(0);
+
+   ArraySetAsSeries(time, true);
+   ArraySetAsSeries(open, true);
+   ArraySetAsSeries(high, true);
+   ArraySetAsSeries(low, true);
+   ArraySetAsSeries(close, true);
+
+   static datetime lastClosedBarTime = 0;
+   static int      lastScanBars      = -1;
+   static int      lastViewMode      = -1;
+
+   int limit = GetScanBarsByMode(rates_total);
+   if(limit < 1) return(rates_total);
+
+   bool needRecalc = (prev_calculated == 0) ||
+                     (time[1] != lastClosedBarTime) ||
+                     (limit != lastScanBars) ||
+                     ((int)InpViewMode != lastViewMode);
+
+   if(!needRecalc)
+      return(rates_total);
+
+   lastClosedBarTime = time[1];
+   lastScanBars      = limit;
+   lastViewMode      = (int)InpViewMode;
+
+   ObjectsDeleteAll(0, g_prefix);
+
+   bool     inMotherRange = false;
+   double   mHigh         = 0.0;
+   double   mLow          = 0.0;
+   datetime motherTime    = 0;
+   int      insideCount   = 0;
+   datetime lastInsideEnd = 0;
+
+   // Chỉ duyệt tới i = 1 (nến đã đóng gần nhất), bỏ qua nến đang chạy i = 0
+   for(int i = limit; i >= 1; i--)
+   {
+      // 1. NHẬN DIỆN & TỰ ĐỘNG MỞ RỘNG VÙNG INSIDE BAR
+      if(inMotherRange)
+      {
+         if(high[i] <= mHigh && low[i] >= mLow)
+         {
+            insideCount++;
+            lastInsideEnd = time[i];
+         }
+         else
+         {
+            bool isActiveAtClosedPresent = (lastInsideEnd == time[1]);
+            bool allowDraw = (InpViewMode == VIEW_PRESENT) ||
+                             (InpViewMode == VIEW_HISTORICAL && !isActiveAtClosedPresent);
+
+            if(InpShowInsideZone && insideCount >= InpMinInsideBars && allowDraw)
+            {
+               DrawZoneBox("IN_" + IntegerToString((long)motherTime),
+                           motherTime, lastInsideEnd, mHigh, mLow, InpInsideColor, true);
+            }
+
+            inMotherRange = false;
+            insideCount   = 0;
+            lastInsideEnd = 0;
+         }
+      }
+
+      // 2. NHẬN DIỆN & MỞ RỘNG VÙNG OUTSIDE BAR (CHỈ XÉT NẾN ĐÃ ĐÓNG)
+      if(InpShowOutsideZone && (i + 1 < rates_total))
+      {
+         bool isOutside = (high[i] > high[i + 1]) && (low[i] < low[i + 1]);
+         if(isOutside)
+         {
+            double   oHigh    = high[i];
+            double   oLow     = low[i];
+            datetime tStart   = time[i];
+            datetime tEnd     = time[1];
+            bool     isBroken = false;
+
+            for(int j = i - 1; j >= 1; j--)
+            {
+               if(high[j] > oHigh || low[j] < oLow)
+               {
+                  tEnd     = time[j];
+                  isBroken = true;
+                  break;
+               }
+            }
+
+            // Trong Present: vẽ mọi Outside Bar trong 800 nến (không lọc chưa phá vỡ)
+            // Trong Historical: chỉ vẽ Outside Bar đã bị phá vỡ trong 10000 nến
+            bool allowOutDraw = (InpViewMode == VIEW_PRESENT) ||
+                                (InpViewMode == VIEW_HISTORICAL && isBroken);
+
+            if(allowOutDraw)
+            {
+               DrawZoneBox("OUT_" + IntegerToString((long)tStart),
+                           tStart, tEnd, oHigh, oLow, InpOutsideColor, InpFillOutsideBox);
+            }
+         }
+      }
+
+      // 3. KHỞI TẠO NẾN MẸ MỚI KHI KHÔNG ĐANG TRONG VÙNG NÉN
+      if(!inMotherRange)
+      {
+         inMotherRange = true;
+         mHigh         = high[i];
+         mLow          = low[i];
+         motherTime    = time[i];
+         insideCount   = 0;
+         lastInsideEnd = 0;
+      }
+   }
+
+   // Cụm Inside Bar còn kéo dài tới tận nến đã đóng gần nhất (i == 1)
+   if(inMotherRange && InpShowInsideZone && insideCount >= InpMinInsideBars && lastInsideEnd > 0)
+   {
+      DrawZoneBox("IN_" + IntegerToString((long)motherTime),
+                  motherTime, lastInsideEnd, mHigh, mLow, InpInsideColor, true);
+   }
+
+   return(rates_total);
+}
+
+//+------------------------------------------------------------------+
+//| Vẽ hoặc cập nhật hộp vùng giá Inside / Outside Bar               |
+//+------------------------------------------------------------------+
+void DrawZoneBox(const string suffix, datetime tStart, datetime tEnd,
+                 double topPrice, double bottomPrice, color boxColor, bool fillBox)
+{
+   string name = g_prefix + suffix;
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_RECTANGLE, 0, tStart, topPrice, tEnd, bottomPrice);
+      ObjectSetInteger(0, name, OBJPROP_COLOR, boxColor);
+      ObjectSetInteger(0, name, OBJPROP_STYLE, fillBox ? STYLE_SOLID : STYLE_DASH);
+      ObjectSetInteger(0, name, OBJPROP_WIDTH, fillBox ? 1 : 2);
+      ObjectSetInteger(0, name, OBJPROP_FILL, fillBox);
+      ObjectSetInteger(0, name, OBJPROP_BACK, true);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+   }
+   else
+   {
+      ObjectSetInteger(0, name, OBJPROP_TIME, 0, tStart);
+      ObjectSetInteger(0, name, OBJPROP_TIME, 1, tEnd);
+      ObjectSetDouble(0, name, OBJPROP_PRICE, 0, topPrice);
+      ObjectSetDouble(0, name, OBJPROP_PRICE, 1, bottomPrice);
+   }
+}
+//+------------------------------------------------------------------+
