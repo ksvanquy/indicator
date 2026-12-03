@@ -1,9 +1,9 @@
 //+------------------------------------------------------------------+
 //|                                    Inside_Outside_Zones_Ind.mq5  |
-//|   v2.60 - Incremental, sửa logic Historical, hộp ôm trọn nến cuối |
+//|   v2.61 - Incremental, Inside strict, phá vỡ xác nhận bằng giá đóng cửa |
 //+------------------------------------------------------------------+
 #property copyright "OneLeg Trading System"
-#property version   "2.60"
+#property version   "2.61"
 #property indicator_chart_window
 #property indicator_buffers 1
 #property indicator_plots   0
@@ -20,7 +20,8 @@ input ENUM_VIEW_MODE InpViewMode        = VIEW_PRESENT; // Chế độ xem
 input int            InpPresentBars     = 800;          // Số nến tối đa cho Present
 input int            InpHistoricalBars  = 10000;        // Số nến tối đa cho Historical
 input int            InpMinInsideBars   = 1;            // Số nến Inside Bar tối thiểu
-input bool           InpStrictInside    = false;        // Inside nghiêm ngặt (< / >, false = <= / >=)
+input bool           InpStrictInside    = true;         // Inside chuẩn (strict < / >, false = <= / >=)
+input bool           InpBreakByClose    = true;         // Phá vỡ xác nhận bằng giá đóng cửa (false = wick)
 input bool           InpShowInsideZone  = true;         // Vẽ vùng Inside Bar
 input bool           InpShowOutsideZone = true;         // Vẽ vùng Outside Bar
 
@@ -69,7 +70,7 @@ int OnInit()
 {
    SetIndexBuffer(0, DummyBuffer, INDICATOR_CALCULATIONS);
    ArraySetAsSeries(DummyBuffer, true);
-   IndicatorSetString(INDICATOR_SHORTNAME, "Inside & Outside Zones (v2.60)");
+   IndicatorSetString(INDICATOR_SHORTNAME, "Inside & Outside Zones (v2.61)");
    return(INIT_SUCCEEDED);
 }
 
@@ -129,7 +130,8 @@ void DrawZoneBox(const string suffix, datetime tStart, datetime tEnd,
 void ProcessBar(const int i,
                 const datetime &time[],
                 const double &high[],
-                const double &low[])
+                const double &low[],
+                const double &close[])
 {
    const int per = PeriodSeconds();
 
@@ -139,9 +141,13 @@ void ProcessBar(const int i,
       bool inside = InpStrictInside
                     ? (high[i] <  g_mHigh && low[i] >  g_mLow)
                     : (high[i] <= g_mHigh && low[i] >= g_mLow);
-      if(inside)
+      // Phá vỡ cụm: theo close (chuẩn) hoặc theo wick
+      bool broken = InpBreakByClose
+                    ? (close[i] > g_mHigh || close[i] < g_mLow)
+                    : !inside;
+      if(!broken)
       {
-         g_insideCount++;
+         if(inside) g_insideCount++;   // wick ra ngoài nhưng close trong range = fakeout, không tính là inside
          g_lastInsideEnd = time[i];
       }
       else
@@ -160,7 +166,10 @@ void ProcessBar(const int i,
    // 2. Outside đang mở: nến i có phá vỡ không?
    for(int k = g_oCount - 1; k >= 0; k--)
    {
-      if(high[i] > g_oHigh[k] || low[i] < g_oLow[k])
+      bool outBroken = InpBreakByClose
+                       ? (close[i] > g_oHigh[k] || close[i] < g_oLow[k])
+                       : (high[i] > g_oHigh[k] || low[i] < g_oLow[k]);
+      if(outBroken)
       {
          DrawZoneBox("OUT_" + IntegerToString((long)g_oStart[k]),
                      g_oStart[k], time[i], g_oHigh[k], g_oLow[k],
@@ -238,12 +247,13 @@ void RefreshLive(const datetime &time[])
 void FullRecalc(const int limit,
                 const datetime &time[],
                 const double &high[],
-                const double &low[])
+                const double &low[],
+                const double &close[])
 {
    ObjectsDeleteAll(0, g_prefix);
    ResetState();
    for(int i = limit; i >= 1; i--)
-      ProcessBar(i, time, high, low);
+      ProcessBar(i, time, high, low, close);
    RefreshLive(time);
 
    g_lastClosedBarTime = time[1];
@@ -270,6 +280,7 @@ int OnCalculate(const int rates_total,
    ArraySetAsSeries(time, true);
    ArraySetAsSeries(high, true);
    ArraySetAsSeries(low, true);
+   ArraySetAsSeries(close, true);
 
    int limit = GetScanBarsByMode(rates_total);
    if(limit < 1) return(rates_total);
@@ -298,7 +309,7 @@ int OnCalculate(const int rates_total,
       else
       {
          for(int i = k - 1; i >= 1; i--)
-            ProcessBar(i, time, high, low);
+            ProcessBar(i, time, high, low, close);
          RefreshLive(time);
          g_lastClosedBarTime = time[1];
          g_barsSinceFull    += (k - 1);
@@ -307,7 +318,7 @@ int OnCalculate(const int rates_total,
       }
    }
 
-   FullRecalc(limit, time, high, low);
+   FullRecalc(limit, time, high, low, close);
    return(rates_total);
 }
 //+------------------------------------------------------------------+
