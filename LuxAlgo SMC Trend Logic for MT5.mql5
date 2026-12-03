@@ -1,0 +1,391 @@
+//+------------------------------------------------------------------+
+//|                                       SMC_Trend_LuxAlgo_MTF.mq5  |
+//|     Full TF + ID in object names & internal struct; clean text   |
+//|     ("BOS" / "CHoCH") on chart labels                            |
+//+------------------------------------------------------------------+
+#property copyright "LuxAlgo SMC Trend Logic for MT5"
+#property version   "2.30"
+#property indicator_chart_window
+#property indicator_buffers 2
+#property indicator_plots   1
+
+#property indicator_label1  "Swing Trend Bias"
+#property indicator_type1   DRAW_NONE
+
+#define LUX_GREEN   C'8,153,129'    // #089981
+#define LUX_RED     C'242,54,69'    // #F23645
+
+#define BULLISH_LEG 1
+#define BEARISH_LEG 0
+#define BULLISH      1
+#define BEARISH     -1
+
+input int  InpSwingLength      = 50;    // Swing Length (nến)
+input int  InpInternalLength   = 5;     // Internal Length (nến)
+input bool InpShowSwing        = true;  // Hiện Swing BOS / CHoCH (nét liền)
+input bool InpShowInternal     = true;  // Hiện Internal BOS / CHoCH (nét chấm)
+input int  InpSwingWidth       = 1;     // Độ dày nét Swing (1-3)
+input int  InpSwingFontSize    = 8;     // Cỡ chữ Swing BOS / CHoCH
+input int  InpInternalFontSize = 7;     // Cỡ chữ Internal BOS / CHoCH
+input bool InpPresentOnly      = false; // Chỉ giữ tín hiệu mới nhất (Present mode)
+
+double SwingBiasBuffer[];
+double InternalBiasBuffer[];
+
+struct SPivot
+{
+   double   currentLevel;
+   double   lastLevel;
+   bool     crossed;
+   datetime barTime;
+};
+
+struct SStructureEvent
+{
+   int      id;
+   string   timeframe;
+   string   structType;   // "SWING" hoặc "INTERNAL"
+   string   tag;          // "BOS" hoặc "CHoCH"
+   int      bias;         // BULLISH (+1) hoặc BEARISH (-1)
+   double   level;
+   datetime pivotTime;
+   datetime breakTime;
+   string   lineObjName;
+   string   textObjName;
+};
+
+SPivot g_swingHigh;
+SPivot g_swingLow;
+SPivot g_internalHigh;
+SPivot g_internalLow;
+
+SStructureEvent g_events[];
+
+int  g_swingTrend    = 0;
+int  g_internalTrend = 0;
+
+int  g_swingLeg      = 0;
+int  g_prevSwingLeg  = 0;
+bool g_swingLegInit  = false;
+
+int  g_intLeg        = 0;
+int  g_prevIntLeg    = 0;
+bool g_intLegInit    = false;
+
+int    g_eventSeq    = 0;
+string g_prefix      = "SMC_";
+string g_tfLabel     = "";
+
+string GetTimeframeShortName(ENUM_TIMEFRAMES tf)
+{
+   string s = EnumToString(tf);
+   StringReplace(s, "PERIOD_", "");
+   return s;
+}
+
+string FormatEventId(int id)
+{
+   return StringFormat("%04d", id);
+}
+
+void ResetAll()
+{
+   ZeroMemory(g_swingHigh);
+   ZeroMemory(g_swingLow);
+   ZeroMemory(g_internalHigh);
+   ZeroMemory(g_internalLow);
+
+   ArrayResize(g_events, 0);
+
+   g_swingTrend    = 0;
+   g_internalTrend = 0;
+
+   g_swingLeg      = 0;
+   g_prevSwingLeg  = 0;
+   g_swingLegInit  = false;
+
+   g_intLeg        = 0;
+   g_prevIntLeg    = 0;
+   g_intLegInit    = false;
+
+   g_eventSeq      = 0;
+   ObjectsDeleteAll(0, g_prefix);
+}
+
+double MaxHigh(const double &high[], int start_idx, int count, int rates_total)
+{
+   if(count <= 0 || start_idx < 0 || start_idx >= rates_total)
+      return -DBL_MAX;
+   int end_idx = MathMin(rates_total - 1, start_idx + count - 1);
+   double val = high[start_idx];
+   for(int i = start_idx + 1; i <= end_idx; i++)
+      if(high[i] > val) val = high[i];
+   return val;
+}
+
+double MinLow(const double &low[], int start_idx, int count, int rates_total)
+{
+   if(count <= 0 || start_idx < 0 || start_idx >= rates_total)
+      return DBL_MAX;
+   int end_idx = MathMin(rates_total - 1, start_idx + count - 1);
+   double val = low[start_idx];
+   for(int i = start_idx + 1; i <= end_idx; i++)
+      if(low[i] < val) val = low[i];
+   return val;
+}
+
+int CalcLeg(int size, int idx, const double &high[], const double &low[], int rates_total, int &leg_state)
+{
+   if(idx + size >= rates_total)
+      return leg_state;
+
+   double highest_after = MaxHigh(high, idx, size, rates_total);
+   double lowest_after  = MinLow(low,   idx, size, rates_total);
+
+   if(high[idx + size] > highest_after)
+      leg_state = BEARISH_LEG;
+   else if(low[idx + size] < lowest_after)
+      leg_state = BULLISH_LEG;
+
+   return leg_state;
+}
+
+void StepPivot(int size, bool isInternal, int idx,
+               const datetime &time[], const double &high[], const double &low[],
+               int rates_total, int &leg_state, int &prev_leg, bool &leg_init)
+{
+   if(idx + size >= rates_total)
+      return;
+
+   int cur_leg = CalcLeg(size, idx, high, low, rates_total, leg_state);
+   if(!leg_init)
+   {
+      prev_leg = cur_leg;
+      leg_init = true;
+      return;
+   }
+
+   int delta = cur_leg - prev_leg;
+   prev_leg = cur_leg;
+
+   if(delta == 1)
+   {
+      if(isInternal)
+      {
+         g_internalLow.lastLevel    = g_internalLow.currentLevel;
+         g_internalLow.currentLevel = low[idx + size];
+         g_internalLow.crossed      = false;
+         g_internalLow.barTime      = time[idx + size];
+      }
+      else
+      {
+         g_swingLow.lastLevel    = g_swingLow.currentLevel;
+         g_swingLow.currentLevel = low[idx + size];
+         g_swingLow.crossed      = false;
+         g_swingLow.barTime      = time[idx + size];
+      }
+   }
+   else if(delta == -1)
+   {
+      if(isInternal)
+      {
+         g_internalHigh.lastLevel    = g_internalHigh.currentLevel;
+         g_internalHigh.currentLevel = high[idx + size];
+         g_internalHigh.crossed      = false;
+         g_internalHigh.barTime      = time[idx + size];
+      }
+      else
+      {
+         g_swingHigh.lastLevel    = g_swingHigh.currentLevel;
+         g_swingHigh.currentLevel = high[idx + size];
+         g_swingHigh.crossed      = false;
+         g_swingHigh.barTime      = time[idx + size];
+      }
+   }
+}
+
+void RecordAndDrawEvent(bool isInternal, datetime t_pivot, datetime t_break,
+                         double price, color clr, string tag, int new_bias)
+{
+   if(t_pivot <= 0 || t_break <= 0)
+      return;
+
+   g_eventSeq++;
+   string sType  = isInternal ? "INTERNAL" : "SWING";
+   string idStr  = FormatEventId(g_eventSeq);
+   string baseId = g_prefix + g_tfLabel + "_" + sType + "_" + idStr + "_" + tag;
+
+   SStructureEvent ev;
+   ev.id          = g_eventSeq;
+   ev.timeframe   = g_tfLabel;
+   ev.structType  = sType;
+   ev.tag         = tag;
+   ev.bias        = new_bias;
+   ev.level       = price;
+   ev.pivotTime   = t_pivot;
+   ev.breakTime   = t_break;
+   ev.lineObjName = baseId + "_LN";
+   ev.textObjName = baseId + "_TX";
+
+   int sz = ArraySize(g_events);
+   ArrayResize(g_events, sz + 1);
+   g_events[sz] = ev;
+
+   bool allow_draw = isInternal ? InpShowInternal : InpShowSwing;
+   if(!allow_draw)
+      return;
+
+   if(InpPresentOnly)
+      ObjectsDeleteAll(0, g_prefix);
+
+   int width = isInternal ? 1 : MathMax(1, MathMin(3, InpSwingWidth));
+
+   ObjectCreate(0, ev.lineObjName, OBJ_TREND, 0, t_pivot, price, t_break, price);
+   ObjectSetInteger(0, ev.lineObjName, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, ev.lineObjName, OBJPROP_STYLE, isInternal ? STYLE_DOT : STYLE_SOLID);
+   ObjectSetInteger(0, ev.lineObjName, OBJPROP_WIDTH, width);
+   ObjectSetInteger(0, ev.lineObjName, OBJPROP_RAY_RIGHT, false);
+   ObjectSetInteger(0, ev.lineObjName, OBJPROP_BACK, true);
+   ObjectSetInteger(0, ev.lineObjName, OBJPROP_SELECTABLE, false);
+
+   datetime t_mid  = t_pivot + (datetime)((t_break - t_pivot) / 2);
+   int font_sz     = isInternal ? InpInternalFontSize : InpSwingFontSize;
+   bool bull_break = (new_bias == BULLISH);
+
+   // Nhãn trên chart chỉ hiển thị gọn "BOS" hoặc "CHoCH"
+   ObjectCreate(0, ev.textObjName, OBJ_TEXT, 0, t_mid, price);
+   ObjectSetString(0, ev.textObjName, OBJPROP_TEXT, " " + tag + " ");
+   ObjectSetString(0, ev.textObjName, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, ev.textObjName, OBJPROP_FONTSIZE, font_sz);
+   ObjectSetInteger(0, ev.textObjName, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, ev.textObjName, OBJPROP_ANCHOR, bull_break ? ANCHOR_LOWER : ANCHOR_UPPER);
+   ObjectSetInteger(0, ev.textObjName, OBJPROP_BACK, false);
+   ObjectSetInteger(0, ev.textObjName, OBJPROP_SELECTABLE, false);
+}
+
+void StepTrend(bool isInternal, int idx, const datetime &time[], const double &close[], int rates_total)
+{
+   if(idx < 0 || idx + 1 >= rates_total)
+      return;
+
+   double h_lvl     = isInternal ? g_internalHigh.currentLevel : g_swingHigh.currentLevel;
+   bool   h_crs     = isInternal ? g_internalHigh.crossed      : g_swingHigh.crossed;
+   datetime h_t     = isInternal ? g_internalHigh.barTime      : g_swingHigh.barTime;
+
+   bool extra_bull  = isInternal ? (g_internalHigh.currentLevel != g_swingHigh.currentLevel) : true;
+
+   if(h_lvl > 0.0 && !h_crs && extra_bull)
+   {
+      if(close[idx + 1] <= h_lvl && close[idx] > h_lvl)
+      {
+         int prev_b = isInternal ? g_internalTrend : g_swingTrend;
+         string tag = (prev_b == BEARISH) ? "CHoCH" : "BOS";
+
+         if(isInternal)
+         {
+            g_internalHigh.crossed = true;
+            g_internalTrend        = BULLISH;
+         }
+         else
+         {
+            g_swingHigh.crossed = true;
+            g_swingTrend        = BULLISH;
+         }
+
+         RecordAndDrawEvent(isInternal, h_t, time[idx], h_lvl, LUX_GREEN, tag, BULLISH);
+      }
+   }
+
+   double l_lvl     = isInternal ? g_internalLow.currentLevel : g_swingLow.currentLevel;
+   bool   l_crs     = isInternal ? g_internalLow.crossed      : g_swingLow.crossed;
+   datetime l_t     = isInternal ? g_internalLow.barTime      : g_swingLow.barTime;
+
+   bool extra_bear  = isInternal ? (g_internalLow.currentLevel != g_swingLow.currentLevel) : true;
+
+   if(l_lvl > 0.0 && !l_crs && extra_bear)
+   {
+      if(close[idx + 1] >= l_lvl && close[idx] < l_lvl)
+      {
+         int prev_b = isInternal ? g_internalTrend : g_swingTrend;
+         string tag = (prev_b == BULLISH) ? "CHoCH" : "BOS";
+
+         if(isInternal)
+         {
+            g_internalLow.crossed = true;
+            g_internalTrend       = BEARISH;
+         }
+         else
+         {
+            g_swingLow.crossed = true;
+            g_swingTrend       = BEARISH;
+         }
+
+         RecordAndDrawEvent(isInternal, l_t, time[idx], l_lvl, LUX_RED, tag, BEARISH);
+      }
+   }
+}
+
+int OnInit()
+{
+   g_tfLabel = GetTimeframeShortName(_Period);
+
+   SetIndexBuffer(0, SwingBiasBuffer,    INDICATOR_DATA);
+   SetIndexBuffer(1, InternalBiasBuffer, INDICATOR_DATA);
+   ResetAll();
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   ObjectsDeleteAll(0, g_prefix);
+}
+
+int OnCalculate(const int rates_total,
+                const int prev_calculated,
+                const datetime &time[],
+                const double &open[],
+                const double &high[],
+                const double &low[],
+                const double &close[],
+                const long &tick_volume[],
+                const long &volume[],
+                const int &spread[])
+{
+   int need = MathMax(InpSwingLength, InpInternalLength) + 3;
+   if(rates_total <= need)
+      return 0;
+
+   ArraySetAsSeries(time, true);
+   ArraySetAsSeries(open, true);
+   ArraySetAsSeries(high, true);
+   ArraySetAsSeries(low, true);
+   ArraySetAsSeries(close, true);
+   ArraySetAsSeries(SwingBiasBuffer, true);
+   ArraySetAsSeries(InternalBiasBuffer, true);
+
+   int start_idx;
+   if(prev_calculated <= 0 || prev_calculated > rates_total)
+   {
+      ResetAll();
+      start_idx = rates_total - 2;
+   }
+   else
+   {
+      start_idx = MathMin(rates_total - prev_calculated + 1, rates_total - 2);
+      if(start_idx < 0) start_idx = 0;
+   }
+
+   for(int idx = start_idx; idx >= 0; idx--)
+   {
+      StepPivot(InpSwingLength,    false, idx, time, high, low, rates_total, g_swingLeg, g_prevSwingLeg, g_swingLegInit);
+      StepPivot(InpInternalLength, true,  idx, time, high, low, rates_total, g_intLeg,   g_prevIntLeg,   g_intLegInit);
+
+      StepTrend(false, idx, time, close, rates_total);
+      StepTrend(true,  idx, time, close, rates_total);
+
+      SwingBiasBuffer[idx]    = (double)g_swingTrend;
+      InternalBiasBuffer[idx] = (double)g_internalTrend;
+   }
+
+   return rates_total;
+}
